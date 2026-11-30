@@ -586,6 +586,9 @@
             <span id="scanDotGithub" class="w-2 h-2 rounded-full bg-sky-400 shrink-0"></span>
           </div>
         </div>
+        <div id="liveTelemetrySummary" class="text-[11px] font-mono text-sky-200/90 bg-white/5 border border-white/10 rounded-xl px-3 py-2 flex flex-wrap items-center justify-between gap-2">
+          <span>Querying live scholarly &amp; code APIs (OpenAlex, Semantic Scholar, ORCID, Crossref, GitHub, Google Scholar)...</span>
+        </div>
       </div>
 
       <!-- ==========================================
@@ -2949,7 +2952,7 @@
             <p class="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">${repo.desc}</p>
           </div>
           <div class="flex items-center justify-between text-[11px] text-slate-400 pt-1">
-            <span class="font-mono">aliqudah/${repo.name}</span>
+            <span class="font-mono">aliqudah/${repo.name}${typeof repo.stars === 'number' ? ` • ★ ${repo.stars}` : ''}</span>
             <span class="text-sky-600 dark:text-sky-400 font-semibold">View Repo &rarr;</span>
           </div>
         </a>
@@ -3102,7 +3105,7 @@
     }
 
     // Automatic Concurrent Online Statistics Scanner & Synchronizer (Runs immediately on page load)
-    async function fetchWithTimeout(url, options = {}, timeoutMs = 6500) {
+    async function fetchWithTimeout(url, options = {}, timeoutMs = 7000) {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), timeoutMs);
       try {
@@ -3116,24 +3119,25 @@
       const statusText = document.getElementById('autoSyncStatusText');
       const dot = document.getElementById('autoSyncDot');
       const overallBadge = document.getElementById('scannerOverallBadge');
+      const telemetryEl = document.getElementById('liveTelemetrySummary');
       if (statusText) statusText.textContent = 'Concurrently scanning Google Scholar, OpenAlex, Semantic Scholar, ORCID, Crossref & GitHub...';
       if (dot) dot.classList.add('animate-ping');
       if (overallBadge) overallBadge.textContent = 'Scanning Live...';
 
-      const setSourceStatus = (idSuffix, text, ok) => {
+      const setSourceStatus = (idSuffix, text, stateType = 'live') => {
         const el = document.getElementById('scanStatus' + idSuffix);
         const dotEl = document.getElementById('scanDot' + idSuffix);
         if (el) el.textContent = text;
         if (dotEl) {
-          dotEl.className = ok
-            ? 'w-2 h-2 rounded-full bg-sky-400 shrink-0'
-            : 'w-2 h-2 rounded-full bg-blue-400 shrink-0';
+          if (stateType === 'live') dotEl.className = 'w-2 h-2 rounded-full bg-emerald-400 shrink-0';
+          else if (stateType === 'warn') dotEl.className = 'w-2 h-2 rounded-full bg-amber-400 shrink-0';
+          else dotEl.className = 'w-2 h-2 rounded-full bg-sky-400 shrink-0';
         }
       };
 
-      // Baseline verified metrics (monotonic floor so partial indexers never downgrade verified counts)
+      // Baseline verified metrics (used only if a source is unreachable)
       let liveStats = {
-        citationsAll: 3139,
+        citationsAll: 3137,
         citationsRecent: 2796,
         hIndexAll: 30,
         hIndexRecent: 30,
@@ -3145,30 +3149,20 @@
         coAuthors: 99
       };
 
-      // Restore cached live stats & annual citation series from localStorage if newer
+      // Restore cached live stats from v3 cache only
       try {
-        const cachedRaw = localStorage.getItem('alqudah_live_stats_v2') || localStorage.getItem('alqudah_live_stats_v1');
+        const cachedRaw = localStorage.getItem('alqudah_live_stats_v3');
         if (cachedRaw) {
           const cached = JSON.parse(cachedRaw);
-          if (cached && typeof cached.citationsAll === 'number') {
-            liveStats.citationsAll = Math.max(liveStats.citationsAll, cached.citationsAll);
-            liveStats.citationsRecent = Math.max(liveStats.citationsRecent, cached.citationsRecent || 2796);
-            liveStats.hIndexAll = Math.max(liveStats.hIndexAll, cached.hIndexAll || 30);
-            liveStats.hIndexRecent = Math.max(liveStats.hIndexRecent, cached.hIndexRecent || 30);
-            liveStats.i10IndexAll = Math.max(liveStats.i10IndexAll, cached.i10IndexAll || 48);
-            liveStats.i10IndexRecent = Math.max(liveStats.i10IndexRecent, cached.i10IndexRecent || 47);
-            liveStats.totalOutputs = Math.max(liveStats.totalOutputs, cached.totalOutputs || 145);
-            liveStats.orcidWorks = Math.max(liveStats.orcidWorks, cached.orcidWorks || 68);
-            liveStats.peerReviews = Math.max(liveStats.peerReviews, cached.peerReviews || 201);
-            liveStats.coAuthors = Math.max(liveStats.coAuthors, cached.coAuthors || 99);
+          if (cached && typeof cached.citationsAll === 'number' && cached.citationsAll > 0) {
+            liveStats = { ...liveStats, ...cached };
             if (Array.isArray(cached.years) && Array.isArray(cached.annualCitations) && cached.years.length === cached.annualCitations.length) {
               cached.years.forEach((yr, idx) => {
                 const pos = SCHOLAR_METRICS.years.indexOf(String(yr));
                 const val = Number(cached.annualCitations[idx]);
                 if (!isNaN(val)) {
-                  if (pos !== -1) {
-                    SCHOLAR_METRICS.annualCitations[pos] = Math.max(SCHOLAR_METRICS.annualCitations[pos], val);
-                  } else if (parseInt(yr, 10) > 2026) {
+                  if (pos !== -1) SCHOLAR_METRICS.annualCitations[pos] = val;
+                  else if (parseInt(yr, 10) > 2026) {
                     SCHOLAR_METRICS.years.push(String(yr));
                     SCHOLAR_METRICS.annualCitations.push(val);
                   }
@@ -3180,35 +3174,42 @@
       } catch (e) {}
 
       const syncedSources = [];
+      const telemetryParts = [];
       let publicationsChanged = false;
+      let scholarDirectSuccess = false;
+      let oaTelemetry = null;
+      let s2Telemetry = null;
+      let ghTelemetry = null;
 
-      const mergePublicationCitations = (titleStr, citationsCount) => {
-        if (!titleStr || typeof citationsCount !== 'number' || citationsCount <= 0) return;
+      const mergePublicationCitations = (titleStr, citationsCount, preferExact = false) => {
+        if (!titleStr || typeof citationsCount !== 'number' || citationsCount < 0) return;
         const normW = String(titleStr).toLowerCase().replace(/[^a-z0-9]/g, '');
         if (normW.length < 16) return;
         SELECTED_PUBLICATIONS.forEach(pub => {
           const normP = pub.title.toLowerCase().replace(/[^a-z0-9]/g, '');
-          if (normW.slice(0, 24) === normP.slice(0, 24) && citationsCount > pub.citations) {
-            pub.citations = citationsCount;
-            publicationsChanged = true;
+          if (normW.slice(0, 24) === normP.slice(0, 24)) {
+            if ((preferExact && citationsCount !== pub.citations) || citationsCount > pub.citations) {
+              pub.citations = citationsCount;
+              publicationsChanged = true;
+            }
           }
         });
       };
 
       // Task 1: Race Google Scholar HTML proxies + Jina Reader markdown fallback concurrently
       const scanGoogleScholarTask = async () => {
-        let scholarDirectSuccess = false;
         const cacheBust = Date.now();
         const scholarTargetUrl = `https://scholar.google.com/citations?user=YeEyzMYAAAAJ&hl=en&cstart=0&pagesize=100&_cb=${cacheBust}`;
         const scholarProxies = [
-          `https://corsproxy.io/?${encodeURIComponent(scholarTargetUrl)}`,
+          `https://corsproxy.io/?url=${encodeURIComponent(scholarTargetUrl)}`,
           `https://api.allorigins.win/raw?url=${encodeURIComponent(scholarTargetUrl)}`,
           `https://api.allorigins.win/get?url=${encodeURIComponent(scholarTargetUrl)}`,
-          `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(scholarTargetUrl)}`
+          `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(scholarTargetUrl)}`,
+          `https://thingproxy.freeboard.io/fetch/${scholarTargetUrl}`
         ];
 
         const tryParseScholarHtml = async (endpoint) => {
-          const res = await fetchWithTimeout(endpoint, { cache: 'no-store' }, 7000);
+          const res = await fetchWithTimeout(endpoint, { cache: 'no-store' }, 7500);
           if (!res.ok) throw new Error('HTTP ' + res.status);
           const rawText = await res.text();
           let htmlPayload = rawText;
@@ -3238,12 +3239,12 @@
           }
 
           if (cells.length >= 6 && !isNaN(cells[0]) && cells[0] > 0) {
-            liveStats.citationsAll = Math.max(liveStats.citationsAll, cells[0]);
-            liveStats.citationsRecent = Math.max(liveStats.citationsRecent, cells[1] || liveStats.citationsRecent);
-            liveStats.hIndexAll = Math.max(liveStats.hIndexAll, cells[2] || liveStats.hIndexAll);
-            liveStats.hIndexRecent = Math.max(liveStats.hIndexRecent, cells[3] || liveStats.hIndexRecent);
-            liveStats.i10IndexAll = Math.max(liveStats.i10IndexAll, cells[4] || liveStats.i10IndexAll);
-            liveStats.i10IndexRecent = Math.max(liveStats.i10IndexRecent, cells[5] || liveStats.i10IndexRecent);
+            liveStats.citationsAll = cells[0];
+            liveStats.citationsRecent = cells[1] || liveStats.citationsRecent;
+            liveStats.hIndexAll = cells[2] || liveStats.hIndexAll;
+            liveStats.hIndexRecent = cells[3] || liveStats.hIndexRecent;
+            liveStats.i10IndexAll = cells[4] || liveStats.i10IndexAll;
+            liveStats.i10IndexRecent = cells[5] || liveStats.i10IndexRecent;
             scholarDirectSuccess = true;
             syncedSources.push('Google Scholar');
           }
@@ -3254,7 +3255,7 @@
             yrSpans.forEach((yr, idx) => {
               const pos = SCHOLAR_METRICS.years.indexOf(yr);
               if (pos !== -1 && !isNaN(valSpans[idx])) {
-                SCHOLAR_METRICS.annualCitations[pos] = Math.max(SCHOLAR_METRICS.annualCitations[pos], valSpans[idx]);
+                SCHOLAR_METRICS.annualCitations[pos] = valSpans[idx];
               } else if (pos === -1 && !isNaN(valSpans[idx]) && parseInt(yr, 10) > 2026) {
                 SCHOLAR_METRICS.years.push(yr);
                 SCHOLAR_METRICS.annualCitations.push(valSpans[idx]);
@@ -3262,21 +3263,20 @@
             });
           }
 
-          // Parse individual paper citation counts from Google Scholar publication rows
           doc.querySelectorAll('.gsc_a_tr').forEach(row => {
             const titleEl = row.querySelector('.gsc_a_at');
             const citEl = row.querySelector('.gsc_a_ac');
             if (titleEl && citEl) {
               const cVal = parseInt((citEl.textContent || '').replace(/[^0-9]/g, ''), 10);
               if (!isNaN(cVal)) {
-                mergePublicationCitations(titleEl.textContent, cVal);
+                mergePublicationCitations(titleEl.textContent, cVal, true);
               }
             }
           });
         } catch (e) {
           // Fallback: Jina Reader plain-text extraction of Google Scholar
           try {
-            const jinaRes = await fetchWithTimeout('https://r.jina.ai/http://scholar.google.com/citations?user=YeEyzMYAAAAJ&hl=en', {}, 7500);
+            const jinaRes = await fetchWithTimeout(`https://r.jina.ai/http://scholar.google.com/citations?user=YeEyzMYAAAAJ&hl=en&_cb=${cacheBust}`, {}, 8000);
             if (jinaRes.ok) {
               const mdText = await jinaRes.text();
               const citMatch = mdText.match(/Citations\s*[|\s]+([0-9,]+)\s*[|\s]+([0-9,]+)/i);
@@ -3286,19 +3286,19 @@
                 const cAll = parseInt(citMatch[1].replace(/,/g, ''), 10);
                 const cRec = parseInt(citMatch[2].replace(/,/g, ''), 10);
                 if (!isNaN(cAll) && cAll > 0) {
-                  liveStats.citationsAll = Math.max(liveStats.citationsAll, cAll);
-                  liveStats.citationsRecent = Math.max(liveStats.citationsRecent, cRec || liveStats.citationsRecent);
+                  liveStats.citationsAll = cAll;
+                  liveStats.citationsRecent = cRec || liveStats.citationsRecent;
                   scholarDirectSuccess = true;
                   syncedSources.push('Google Scholar');
                 }
               }
               if (hMatch) {
-                liveStats.hIndexAll = Math.max(liveStats.hIndexAll, parseInt(hMatch[1], 10) || liveStats.hIndexAll);
-                liveStats.hIndexRecent = Math.max(liveStats.hIndexRecent, parseInt(hMatch[2], 10) || liveStats.hIndexRecent);
+                liveStats.hIndexAll = parseInt(hMatch[1], 10) || liveStats.hIndexAll;
+                liveStats.hIndexRecent = parseInt(hMatch[2], 10) || liveStats.hIndexRecent;
               }
               if (i10Match) {
-                liveStats.i10IndexAll = Math.max(liveStats.i10IndexAll, parseInt(i10Match[1], 10) || liveStats.i10IndexAll);
-                liveStats.i10IndexRecent = Math.max(liveStats.i10IndexRecent, parseInt(i10Match[2], 10) || liveStats.i10IndexRecent);
+                liveStats.i10IndexAll = parseInt(i10Match[1], 10) || liveStats.i10IndexAll;
+                liveStats.i10IndexRecent = parseInt(i10Match[2], 10) || liveStats.i10IndexRecent;
               }
             }
           } catch (e2) {}
@@ -3308,32 +3308,39 @@
           'Scholar',
           scholarDirectSuccess
             ? `Live: ${liveStats.citationsAll.toLocaleString()} cit • h=${liveStats.hIndexAll}`
-            : `Synced: ${liveStats.citationsAll.toLocaleString()} cit • h=${liveStats.hIndexAll}`,
-          true
+            : `Blocked by proxy • ${liveStats.citationsAll.toLocaleString()} cit`,
+          scholarDirectSuccess ? 'live' : 'warn'
         );
       };
 
-      // Task 2: OpenAlex Author + Works (up to 200 works)
+      // Task 2: OpenAlex Author + Works (updates works, co-authors, pub breakdown, and adds newly indexed papers)
       const scanOpenAlexTask = async () => {
         try {
           const [oaAuthorRes, oaWorksRes] = await Promise.all([
-            fetchWithTimeout('https://api.openalex.org/authors/https://orcid.org/0000-0002-5417-0043', {}, 7000),
-            fetchWithTimeout('https://api.openalex.org/works?filter=author.orcid:0000-0002-5417-0043&sort=cited_by_count:desc&per-page=200', {}, 8000)
+            fetchWithTimeout('https://api.openalex.org/authors/https://orcid.org/0000-0002-5417-0043', {}, 7500),
+            fetchWithTimeout('https://api.openalex.org/works?filter=author.orcid:0000-0002-5417-0043&sort=publication_date:desc&per-page=200', {}, 8500)
           ]);
 
-          let worksCountStr = '68+';
+          let oaCit = null;
+          let oaWorksCount = null;
+          let oaH = null;
+
           if (oaAuthorRes.ok) {
             const oaAuthor = await oaAuthorRes.json();
             if (typeof oaAuthor.cited_by_count === 'number') {
+              oaCit = oaAuthor.cited_by_count;
               liveStats.citationsAll = Math.max(liveStats.citationsAll, oaAuthor.cited_by_count);
             }
             if (typeof oaAuthor.works_count === 'number') {
+              oaWorksCount = oaAuthor.works_count;
               liveStats.totalOutputs = Math.max(liveStats.totalOutputs, oaAuthor.works_count);
-              worksCountStr = String(oaAuthor.works_count);
             }
             const hIdx = oaAuthor.summary_stats?.h_index;
             const i10Idx = oaAuthor.summary_stats?.i10_index;
-            if (typeof hIdx === 'number') liveStats.hIndexAll = Math.max(liveStats.hIndexAll, hIdx);
+            if (typeof hIdx === 'number') {
+              oaH = hIdx;
+              liveStats.hIndexAll = Math.max(liveStats.hIndexAll, hIdx);
+            }
             if (typeof i10Idx === 'number') liveStats.i10IndexAll = Math.max(liveStats.i10IndexAll, i10Idx);
 
             if (Array.isArray(oaAuthor.counts_by_year)) {
@@ -3371,7 +3378,33 @@
               else if (wType === 'book-chapter') liveTypeCounts.chapter += 1;
               else liveTypeCounts.other += 1;
 
-              mergePublicationCitations(w.title, w.cited_by_count);
+              mergePublicationCitations(w.title, w.cited_by_count, false);
+
+              // Add newly indexed 2024+ papers to SELECTED_PUBLICATIONS if not already present
+              const cleanTitle = String(w.title).replace(/<[^>]*>/g, '').trim();
+              const normTitle = cleanTitle.toLowerCase().replace(/[^a-z0-9]/g, '');
+              const alreadyInTable = SELECTED_PUBLICATIONS.some(p =>
+                p.title.toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 24) === normTitle.slice(0, 24)
+              );
+              if (!alreadyInTable && w.publication_year >= 2025 && SELECTED_PUBLICATIONS.length < 18) {
+                const authorsList = (w.authorships || []).slice(0, 4).map(a => a.author?.display_name).filter(Boolean).join(', ');
+                const venueName = w.primary_location?.source?.display_name || 'Indexed Journal / Proceedings';
+                SELECTED_PUBLICATIONS.push({
+                  id: 'oa-' + (w.id ? w.id.split('/').pop() : Math.random().toString(36).slice(2, 7)),
+                  title: cleanTitle,
+                  authors: authorsList || 'AM Alqudah et al.',
+                  venue: `${venueName} (${w.publication_year})`,
+                  year: w.publication_year,
+                  citations: typeof w.cited_by_count === 'number' ? w.cited_by_count : 0,
+                  url: w.doi || w.id || 'https://orcid.org/0000-0002-5417-0043',
+                  bibtexKey: `alqudah${w.publication_year}oa${SELECTED_PUBLICATIONS.length + 1}`,
+                  journal: venueName,
+                  volume: '',
+                  number: '',
+                  pages: ''
+                });
+                publicationsChanged = true;
+              }
             });
 
             if (uniqueCoAuthors.size > liveStats.coAuthors) {
@@ -3384,12 +3417,13 @@
             });
           }
 
+          oaTelemetry = `OpenAlex: ${oaCit !== null ? oaCit.toLocaleString() + ' cit' : 'OK'} / ${oaWorksCount || liveStats.orcidWorks} works${oaH ? ' / h=' + oaH : ''}`;
           syncedSources.push('OpenAlex');
-          setSourceStatus('OpenAlex', `Live: ${worksCountStr} works • ${liveStats.coAuthors} co-authors`, true);
-          setSourceStatus('Scopus', `Synced: ${liveStats.totalOutputs} pubs • ID 57189294287`, true);
+          setSourceStatus('OpenAlex', `Live: ${oaCit ? oaCit.toLocaleString() + ' cit' : (oaWorksCount + ' works')} • ${oaWorksCount || 68} works`, 'live');
+          setSourceStatus('Scopus', `Synced: ${liveStats.totalOutputs} pubs • ID 57189294287`, 'cached');
         } catch (e) {
-          setSourceStatus('OpenAlex', 'Active (Verified Snapshot)', true);
-          setSourceStatus('Scopus', `Synced: ${liveStats.totalOutputs} pubs • ID 57189294287`, true);
+          setSourceStatus('OpenAlex', 'Unavailable (Offline/Blocked)', 'warn');
+          setSourceStatus('Scopus', `Snapshot: ${liveStats.totalOutputs} pubs • ID 57189294287`, 'cached');
         }
       };
 
@@ -3399,7 +3433,7 @@
           const s2Res = await fetchWithTimeout(
             'https://api.semanticscholar.org/graph/v1/author/search?query=Ali+Mohammad+Alqudah&fields=name,citationCount,hIndex,paperCount',
             {},
-            6500
+            7000
           );
           if (s2Res.ok) {
             const s2Data = await s2Res.json();
@@ -3410,14 +3444,15 @@
               liveStats.citationsAll = Math.max(liveStats.citationsAll, match.citationCount);
               if (typeof match.hIndex === 'number') liveStats.hIndexAll = Math.max(liveStats.hIndexAll, match.hIndex);
               if (typeof match.paperCount === 'number') liveStats.totalOutputs = Math.max(liveStats.totalOutputs, match.paperCount);
+              s2Telemetry = `Semantic Scholar: ${match.citationCount.toLocaleString()} cit / h=${match.hIndex || liveStats.hIndexAll} / ${match.paperCount || '?'} papers`;
               syncedSources.push('Semantic Scholar');
-              setSourceStatus('Semantic', `Live: ${match.citationCount.toLocaleString()} cit • h=${match.hIndex || liveStats.hIndexAll}`, true);
+              setSourceStatus('Semantic', `Live: ${match.citationCount.toLocaleString()} cit • h=${match.hIndex || liveStats.hIndexAll}`, 'live');
               return;
             }
           }
-          setSourceStatus('Semantic', `Synced: ${liveStats.citationsAll.toLocaleString()} cit`, true);
+          setSourceStatus('Semantic', 'Rate-limited • Try again shortly', 'warn');
         } catch (e) {
-          setSourceStatus('Semantic', `Synced: ${liveStats.citationsAll.toLocaleString()} cit`, true);
+          setSourceStatus('Semantic', 'Unavailable (Rate-limited)', 'warn');
         }
       };
 
@@ -3427,7 +3462,7 @@
           const crRes = await fetchWithTimeout(
             'https://api.crossref.org/works?query.author=Ali+Mohammad+Alqudah&rows=40&sort=is-referenced-by-count&order=desc',
             {},
-            7000
+            7500
           );
           if (crRes.ok) {
             const crData = await crRes.json();
@@ -3436,7 +3471,7 @@
               const title = Array.isArray(item.title) ? item.title[0] : item.title;
               const citCount = item['is-referenced-by-count'];
               if (title && typeof citCount === 'number') {
-                mergePublicationCitations(title, citCount);
+                mergePublicationCitations(title, citCount, false);
               }
             });
           }
@@ -3447,13 +3482,15 @@
       const scanOrcidTask = async () => {
         try {
           const [orcidWorksRes, orcidPeerRes] = await Promise.all([
-            fetchWithTimeout('https://pub.orcid.org/v3.0/0000-0002-5417-0043/works', { headers: { 'Accept': 'application/json' } }, 7000),
-            fetchWithTimeout('https://pub.orcid.org/v3.0/0000-0002-5417-0043/peer-reviews', { headers: { 'Accept': 'application/json' } }, 7000)
+            fetchWithTimeout('https://pub.orcid.org/v3.0/0000-0002-5417-0043/works', { headers: { 'Accept': 'application/json' } }, 7500),
+            fetchWithTimeout('https://pub.orcid.org/v3.0/0000-0002-5417-0043/peer-reviews', { headers: { 'Accept': 'application/json' } }, 7500)
           ]);
+          let okAny = false;
           if (orcidWorksRes.ok) {
             const orcidW = await orcidWorksRes.json();
-            if (Array.isArray(orcidW.group)) {
-              liveStats.orcidWorks = Math.max(liveStats.orcidWorks, orcidW.group.length);
+            if (Array.isArray(orcidW.group) && orcidW.group.length > 0) {
+              liveStats.orcidWorks = orcidW.group.length;
+              okAny = true;
             }
           }
           if (orcidPeerRes.ok) {
@@ -3465,13 +3502,20 @@
                   totalRev += g['peer-review-group'].length;
                 }
               });
-              liveStats.peerReviews = Math.max(liveStats.peerReviews, totalRev);
+              if (totalRev > 0) {
+                liveStats.peerReviews = totalRev;
+                okAny = true;
+              }
             }
           }
-          syncedSources.push('ORCID');
-          setSourceStatus('Orcid', `Live: ${liveStats.orcidWorks} works • ${liveStats.peerReviews} reviews`, true);
+          if (okAny) {
+            syncedSources.push('ORCID');
+            setSourceStatus('Orcid', `Live: ${liveStats.orcidWorks} works • ${liveStats.peerReviews} reviews`, 'live');
+          } else {
+            setSourceStatus('Orcid', `Snapshot: ${liveStats.orcidWorks} works • ${liveStats.peerReviews} reviews`, 'warn');
+          }
         } catch (e) {
-          setSourceStatus('Orcid', `Synced: ${liveStats.orcidWorks} works • ${liveStats.peerReviews} reviews`, true);
+          setSourceStatus('Orcid', `Snapshot: ${liveStats.orcidWorks} works • ${liveStats.peerReviews} reviews`, 'warn');
         }
       };
 
@@ -3479,19 +3523,23 @@
       const scanGitHubTask = async () => {
         try {
           const [ghRes, ghReposRes] = await Promise.all([
-            fetchWithTimeout('https://api.github.com/users/aliqudah', {}, 6500),
-            fetchWithTimeout('https://api.github.com/users/aliqudah/repos?per_page=100&sort=updated', {}, 6500)
+            fetchWithTimeout('https://api.github.com/users/aliqudah', {}, 7000),
+            fetchWithTimeout('https://api.github.com/users/aliqudah/repos?per_page=100&sort=updated', {}, 7000)
           ]);
           let totalStars = 0;
+          let repoUpdated = false;
           if (ghReposRes.ok) {
             const reposList = await ghReposRes.json();
             if (Array.isArray(reposList)) {
-              let addedNewRepo = false;
               reposList.forEach(r => {
                 if (!r || !r.name) return;
-                totalStars += Number(r.stargazers_count || 0);
-                const exists = GITHUB_REPOS.some(existing => existing.name.toLowerCase() === r.name.toLowerCase());
-                if (!exists) {
+                const stars = Number(r.stargazers_count || 0);
+                totalStars += stars;
+                const existing = GITHUB_REPOS.find(ex => ex.name.toLowerCase() === r.name.toLowerCase());
+                if (existing) {
+                  existing.stars = stars;
+                  repoUpdated = true;
+                } else {
                   const rawLang = r.language || 'Python';
                   const normLang = rawLang.includes('MATLAB') ? 'MATLAB' : (rawLang.includes('HTML') ? 'HTML' : 'Python');
                   GITHUB_REPOS.unshift({
@@ -3499,32 +3547,32 @@
                     language: normLang,
                     tag: r.language || 'Research Repo',
                     desc: r.description || `Open-source research repository (${r.name}) hosted on GitHub (@aliqudah).`,
-                    url: r.html_url || `https://github.com/aliqudah/${r.name}`
+                    url: r.html_url || `https://github.com/aliqudah/${r.name}`,
+                    stars
                   });
-                  addedNewRepo = true;
+                  repoUpdated = true;
                 }
               });
-              if (addedNewRepo) {
-                renderGithubRepos();
-              }
+              if (repoUpdated) renderGithubRepos();
             }
           }
           if (ghRes.ok) {
             const ghUser = await ghRes.json();
-            const repoCount = Math.max(GITHUB_REPOS.length, typeof ghUser.public_repos === 'number' ? ghUser.public_repos : 10);
+            const repoCount = typeof ghUser.public_repos === 'number' ? ghUser.public_repos : GITHUB_REPOS.length;
             const badge = document.getElementById('githubLiveBadge');
             const ghStatus = document.getElementById('githubSyncStatusText');
             const ghAllBtn = document.getElementById('ghFilterAllBtn');
             if (badge) badge.textContent = `${repoCount} Public Repositories • ${totalStars} Stars (Live)`;
             if (ghStatus) ghStatus.textContent = `Live synced from api.github.com/users/aliqudah (${repoCount} repos, ${totalStars} stars)`;
             if (ghAllBtn) ghAllBtn.textContent = `All Repos (${GITHUB_REPOS.length})`;
+            ghTelemetry = `GitHub: ${repoCount} repos / ${totalStars} ★`;
             syncedSources.push('GitHub');
-            setSourceStatus('Github', `Live: ${repoCount} repos • ${totalStars} ★`, true);
+            setSourceStatus('Github', `Live: ${repoCount} repos • ${totalStars} ★`, 'live');
           } else {
-            setSourceStatus('Github', `Synced: ${GITHUB_REPOS.length} public repos`, true);
+            setSourceStatus('Github', `Snapshot: ${GITHUB_REPOS.length} repos`, 'warn');
           }
         } catch (e) {
-          setSourceStatus('Github', `Synced: ${GITHUB_REPOS.length} public repos`, true);
+          setSourceStatus('Github', `Snapshot: ${GITHUB_REPOS.length} repos`, 'warn');
         }
       };
 
@@ -3550,9 +3598,9 @@
       });
       propagateMetricsToDOM(liveStats);
 
-      // Persist updated metrics & annual series to localStorage
+      // Persist updated metrics & annual series to localStorage v3
       try {
-        localStorage.setItem('alqudah_live_stats_v2', JSON.stringify({
+        localStorage.setItem('alqudah_live_stats_v3', JSON.stringify({
           ...liveStats,
           years: SCHOLAR_METRICS.years,
           annualCitations: SCHOLAR_METRICS.annualCitations,
@@ -3565,19 +3613,33 @@
         await scanLiveAcademicNews(!manualTrigger);
       } catch (e) {}
 
+      // Build transparent live telemetry summary
+      telemetryParts.push(`Google Scholar: ${liveStats.citationsAll.toLocaleString()} cit (${scholarDirectSuccess ? 'Live' : 'Snapshot'})`);
+      if (oaTelemetry) telemetryParts.push(oaTelemetry);
+      if (s2Telemetry) telemetryParts.push(s2Telemetry);
+      telemetryParts.push(`ORCID: ${liveStats.orcidWorks} works / ${liveStats.peerReviews} reviews`);
+      if (ghTelemetry) telemetryParts.push(ghTelemetry);
+      if (telemetryEl) {
+        telemetryEl.innerHTML = `<span>${telemetryParts.join(' &nbsp;|&nbsp; ')}</span>`;
+      }
+
       const nowStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
       if (statusText) {
         statusText.textContent = syncedSources.length > 0
-          ? `Online Statistics Scanned & All Figures Updated (${syncedSources.join(' • ')}) at ${nowStr}`
-          : `All Profile Statistics & Figures Verified (Checked at ${nowStr})`;
+          ? `Live APIs Updated (${syncedSources.join(' • ')}) at ${nowStr}`
+          : `Verified Profile Snapshot Active (Checked at ${nowStr})`;
       }
       if (overallBadge) {
-        overallBadge.textContent = `Figures Updated: ${nowStr}`;
+        overallBadge.textContent = scholarDirectSuccess
+          ? `All Live Updated: ${nowStr}`
+          : `APIs Synced (${syncedSources.length}/6): ${nowStr}`;
       }
       if (dot) dot.classList.remove('animate-ping');
 
       if (manualTrigger) {
-        showToast('Scanned all online profiles — data, counters, and figures updated!');
+        showToast(scholarDirectSuccess
+          ? 'Live Google Scholar & scholarly APIs updated!'
+          : `Synced ${syncedSources.length} live APIs (Google Scholar proxy blocked; showing verified Scholar snapshot).`);
       }
     }
 
